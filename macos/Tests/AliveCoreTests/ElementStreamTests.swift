@@ -104,6 +104,32 @@ final class ElementStreamTests: XCTestCase {
         XCTAssertNil(vals?.3)
     }
 
+    func testUTF8AcrossBlockBoundariesPreservesErrorPositionAndPriorEvents() {
+        for offset in 8...135 {
+            let prefix = "<a><b/>" + String(repeating: "x", count: offset - 7)
+            let tail = String(repeating: "z", count: 80) + "</a>"
+            XCTAssertNil(run(prefix + "楽🎵" + tail).error)
+            let broken = run(bytes: Array(prefix.utf8) + [0xF0, 0x9F, 0xFF, 0xB5] + Array(tail.utf8))
+            XCTAssertEqual(starts(broken), ["a", "b"])
+            XCTAssertEqual(broken.error, "XML parse error at byte \(offset): invalid UTF-8 sequence")
+        }
+    }
+
+    func testNameIDsFollowFirstStartAndResetPerDocument() {
+        var ids: [Int] = []
+        let stream = ElementStream(onStart: { ids.append($0.nameID ?? -1) }, onEnd: { _ in })
+        XCTAssertNil(stream.run(Data("<a><b/><c><b/></c><d/></a>".utf8)))
+        XCTAssertNil(stream.run(Data("<d><a/></d>".utf8)))
+        XCTAssertEqual(ids, [0, 1, 2, 1, 3, 0, 1])
+    }
+
+    func testEndNamesAfterTableGrowthUseExactUTF8Bytes() {
+        let body = (0..<1100).map { "<track\($0)/>" }.joined()
+        XCTAssertNil(run("<音>\(body)<音></音></音 >").error)
+        XCTAssertNotNil(run("<音>\(body)</楽>").error)
+        XCTAssertNotNil(run("<track>\(body)</track1>").error)
+    }
+
     // MARK: malformed input
 
     func testMalformedInputsReportAnError() {

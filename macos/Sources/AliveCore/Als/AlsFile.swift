@@ -95,13 +95,12 @@ public struct AlsInfo: Sendable {
     public var totalTracks: Int { audioTracks + midiTracks + groupTracks }
 }
 
-/// Reads an .als: gzip over XML (or plain XML). Parsing is streaming (`XMLParser` over the
+/// Reads an .als: gzip over XML (or plain XML). Parsing emits events (`ElementStream` over the
 /// inflated bytes): a typical set is 100 KB on disk and close to 3 MB of XML.
 public enum AlsFile {
-    /// How much inflated XML the scan's parallel workers may hold at once. Typical sets inflate
-    /// to a few MB, the largest seen to ~92 MB: the workers still run side by side on ordinary
-    /// sets, and a giant one waits for the others to finish instead of adding up to gigabytes.
-    static let inflateBudget = ByteBudget(limit: 256 * 1024 * 1024)
+    /// Limit overlapping large XML buffers without reducing the worker count for small sets.
+    /// Larger sets run alone, subject to the separate per-document decompression limit.
+    static let inflateBudget = ByteBudget(limit: 160 * 1024 * 1024)
 
     /// Never throws: failures land in `AlsInfo.error`, with whatever was parsed before them.
     /// `isCancelled` ends a wait for the inflate budget (the info then says "Cancelled").
@@ -242,31 +241,61 @@ final class AlsParser {
         }
     }
 
+    // Most tags are unrelated to catalog metadata. Classify each distinct name
+    // once per document instead of comparing strings on every occurrence.
+    private enum Context: String {
+        case ableton = "Ableton"
+        case audioTrack = "AudioTrack"
+        case midiTrack = "MidiTrack"
+        case groupTrack = "GroupTrack"
+        case mainTrack = "MainTrack"
+        case masterTrack = "MasterTrack"
+        case browserContentPath = "BrowserContentPath"
+        case vst3PluginInfo = "Vst3PluginInfo"
+        case vstPluginInfo = "VstPluginInfo"
+        case auPluginInfo = "AuPluginInfo"
+        case fileRef = "FileRef"
+        case tempo = "Tempo"
+        case scaleInformation = "ScaleInformation"
+        case preferFlatRootNote = "PreferFlatRootNote"
+    }
+    private var contexts: [Context?] = []
+
+    // start() calls this for every start tag. Only start tags allocate name IDs,
+    // so first occurrences arrive in order, starting at zero for each parser.
+    private func context(_ tag: XMLTag) -> Context? {
+        guard let id = tag.nameID else { return Context(rawValue: tag.name) }
+        if id < contexts.count { return contexts[id] }
+        let value = Context(rawValue: tag.name)
+        if id == contexts.count { contexts.append(value) }
+        return value
+    }
+
     private func openContext(_ e: XMLTag) {
-        switch e.name {
-        case "Ableton": info.creator = e.attrs["Creator"] ?? ""
-        case "AudioTrack": info.audioTracks += 1
-        case "MidiTrack": info.midiTracks += 1
-        case "GroupTrack": info.groupTracks += 1
-        case "MainTrack", "MasterTrack": mainTrackDepth = e.depth     // "Master" before Live 12
-        case "BrowserContentPath":
+        switch context(e) {
+        case .ableton: info.creator = e.attrs["Creator"] ?? ""
+        case .audioTrack: info.audioTracks += 1
+        case .midiTrack: info.midiTracks += 1
+        case .groupTrack: info.groupTracks += 1
+        case .mainTrack, .masterTrack: mainTrackDepth = e.depth     // "Master" before Live 12
+        case .browserContentPath:
             if let m = AlsFile.parseBrowserPath(e.value) {
                 pendingManufacturer = m.manufacturer; pendingConfident = m.confident
             }
-        case "Vst3PluginInfo": openPlugin(.vst3, e)
-        case "VstPluginInfo": openPlugin(.vst2, e)
-        case "AuPluginInfo": openPlugin(.audioUnit, e)
-        case "FileRef":
+        case .vst3PluginInfo: openPlugin(.vst3, e)
+        case .vstPluginInfo: openPlugin(.vst2, e)
+        case .auPluginInfo: openPlugin(.audioUnit, e)
+        case .fileRef:
             var f = FileRefInfo()
             f.container = e.parent   // SampleRef = a real sample, the rest is provenance
             fileRef = f; fileRefDepth = e.depth; fileRefHasChildren = false
-        case "Tempo":
+        case .tempo:
             if mainTrackDepth >= 0 && !tempoSeen { tempoDepth = e.depth }
-        case "ScaleInformation":
+        case .scaleInformation:
             if e.parent == "LiveSet" { songScaleDepth = e.depth }
-        case "PreferFlatRootNote":
+        case .preferFlatRootNote:
             if e.parent == "LiveSet" { info.preferFlat = e.bool }
-        default: break
+        case nil: break
         }
     }
 
