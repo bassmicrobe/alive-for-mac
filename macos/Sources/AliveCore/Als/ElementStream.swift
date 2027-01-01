@@ -100,6 +100,9 @@ struct XMLTag {
     /// Number of open ancestors, i.e. upstream's `stack.Count` before the push.
     let depth: Int
 
+    /// Dense, document-local name identifier. Absent for non-interning readers.
+    var nameID: Int? = nil
+
     /// The `Value` attribute, where nearly all Live data sits.
     var value: String? { attrs["Value"] }
     func int(_ fallback: Int = 0) -> Int { Int(attrs["Value"] ?? "") ?? fallback }
@@ -113,13 +116,23 @@ struct XMLTag {
 fileprivate struct NameTable {
     private struct Entry { var hash: UInt32; var off: Int; var len: Int; var string: String }
     private var entries: [Entry] = []
-    private var blob: [UInt8] = []
+    // This table only lives inside parse(), while the input buffer is pinned.
+    // Store offsets into that buffer instead of copying each distinct name.
+    let input: UnsafePointer<UInt8>
+    init(input: UnsafePointer<UInt8>) { self.input = input }
+
+    func matches(_ id: Int, _ start: Int, _ length: Int) -> Bool {
+        let entry = entries[id]
+        return entry.len == length && memcmp(input + entry.off, input + start, length) == 0
+    }
+
     private var slots = [Int32](repeating: -1, count: 1024)
 
     func string(_ id: Int) -> String { entries[id].string }
 
     /// Id of the name at `p[0..<len]`, adding it on first sight.
-    mutating func intern(_ p: UnsafePointer<UInt8>, _ len: Int) -> Int {
+    mutating func intern(_ start: Int, _ len: Int) -> Int {
+        let p = input + start
         var h: UInt32 = 2166136261
         for i in 0..<len { h = (h ^ UInt32(p[i])) &* 16777619 }
         var mask = slots.count - 1
@@ -127,17 +140,12 @@ fileprivate struct NameTable {
         while true {
             let e = Int(slots[s])
             if e < 0 { break }
-            let en = entries[e]
-            if en.hash == h, en.len == len,
-               blob.withUnsafeBufferPointer({ memcmp($0.baseAddress! + en.off, p, len) == 0 }) {
-                return e
-            }
+            if entries[e].hash == h, matches(e, start, len) { return e }
             s = (s + 1) & mask
         }
         let id = entries.count
-        entries.append(Entry(hash: h, off: blob.count, len: len,
+        entries.append(Entry(hash: h, off: start, len: len,
                              string: String(decoding: UnsafeBufferPointer(start: p, count: len), as: UTF8.self)))
-        blob.append(contentsOf: UnsafeBufferPointer(start: p, count: len))
         slots[s] = Int32(id)
         if entries.count * 2 > slots.count {   // grow and re-place
             slots = [Int32](repeating: -1, count: slots.count * 2)
@@ -206,10 +214,21 @@ final class ElementStream {
     }
 
     /// Index of the first byte that breaks UTF-8 well-formedness, or `n` when the whole input is
-    /// valid. ASCII runs are skipped eight bytes at a time.
+    /// valid. ASCII runs are skipped in blocks.
     private static func firstInvalidUTF8(_ p: UnsafePointer<UInt8>, _ n: Int) -> Int {
         var i = 0
         while i < n {
+            // Set XML is mostly ASCII, including long hex buffers. Check a
+            // 64-byte block at a time, then locate the first non-ASCII byte as below.
+            while i + 64 <= n {
+                let b = UnsafeRawPointer(p + i)
+                let v = b.loadUnaligned(as: SIMD16<UInt8>.self)
+                    | b.loadUnaligned(fromByteOffset: 16, as: SIMD16<UInt8>.self)
+                    | b.loadUnaligned(fromByteOffset: 32, as: SIMD16<UInt8>.self)
+                    | b.loadUnaligned(fromByteOffset: 48, as: SIMD16<UInt8>.self)
+                if v.max() >= 0x80 { break }
+                i += 64
+            }
             while i + 8 <= n {
                 let w = UnsafeRawPointer(p + i).loadUnaligned(as: UInt64.self)
                 if w & 0x8080_8080_8080_8080 != 0 { break }
@@ -264,7 +283,7 @@ final class ElementStream {
     private func parse(_ p: UnsafePointer<UInt8>, _ n: Int) -> String? {
         var i = 0
         if n >= 3, p[0] == 0xEF, p[1] == 0xBB, p[2] == 0xBF { i = 3 }
-        var names = NameTable()
+        var names = NameTable(input: p)
         var stack = ContiguousArray<Int>()
         stack.reserveCapacity(64)
         let scratch = AttrScratch()
@@ -290,12 +309,12 @@ final class ElementStream {
                 i += 2
                 let s = i
                 if !Self.scanName(p, n, &i) { return fail("invalid end tag name", at: s) }
-                let id = names.intern(p + s, i - s)
+                let length = i - s
                 while i < n, Self.isSpace(p[i]) { i += 1 }
                 guard i < n else { return fail("unterminated end tag", at: n) }
                 guard p[i] == 0x3E else { return fail("malformed end tag", at: i) }
                 i += 1
-                guard let top = stack.last, top == id else { return fail("mismatched end tag", at: s) }
+                guard let top = stack.last, names.matches(top, s, length) else { return fail("mismatched end tag", at: s) }
                 stack.removeLast()
                 onEnd(stack.count)
             case 0x3F:   // <? ... ?>
@@ -316,7 +335,7 @@ final class ElementStream {
                 i += 1
                 let s = i
                 if !Self.scanName(p, n, &i) { return fail("invalid element name", at: s) }
-                let id = names.intern(p + s, i - s)
+                let id = names.intern(s, i - s)
                 scratch.recs.removeAll(keepingCapacity: true)
                 var selfClose = false
                 var first = true   // the name itself counts as a separator before the first attribute
@@ -341,7 +360,7 @@ final class ElementStream {
                     }
                 }
                 let tag = XMLTag(name: names.string(id), attrs: XMLAttrs(base: p, scratch: scratch),
-                                 parent: stack.last.map { names.string($0) } ?? "", depth: stack.count)
+                                 parent: stack.last.map { names.string($0) } ?? "", depth: stack.count, nameID: id)
                 onStart(tag)
                 if selfClose { onEnd(stack.count) } else { stack.append(id) }
             }
