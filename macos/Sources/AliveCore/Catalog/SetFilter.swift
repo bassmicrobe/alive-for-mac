@@ -85,52 +85,61 @@ public struct SetFilter: Equatable, Sendable {
     public func matches(_ s: SetEntry, tagsOf: (String) -> [String],
                         statusOf: (SetEntry) -> SetStatus = SetFilter.basicStatus,
                         ignoring skip: Ignore = []) -> Bool {
-        if let from, s.modified < from { return false }
-        if let to, s.modified > to { return false }
+        guard let failed = mismatches(s, version: s.shortVersion, ownTags: tagsOf(s.projectDir),
+                                      ignoring: skip, forFacets: false), failed.isEmpty else { return false }
+        return skip.contains(.readiness) || !needsStatus || matchesStatus(statusOf(s))
+    }
 
-        if !skip.contains(.versions), !versions.isEmpty, !versions.contains(s.shortVersion) { return false }
+    fileprivate func matchesStatus(_ status: SetStatus) -> Bool {
+        (readiness.isEmpty || readiness.contains(status.readiness)) && (!staleRenderOnly || status.renderIsStale)
+    }
+
+    /// The groups a row fails before looking up its status. Date and count bounds apply to
+    /// every facet, so a row outside them is ineligible even when a group is ignored.
+    fileprivate func mismatches(_ s: SetEntry, version: @autoclosure () -> String,
+                                ownTags: @autoclosure () -> [String], ignoring skip: Ignore = [],
+                                forFacets: Bool) -> Ignore? {
+        if let from, s.modified < from { return nil }
+        if let to, s.modified > to { return nil }
+        if tracksMin >= 0, s.tracks < tracksMin { return nil }
+        if tracksMax >= 0, s.tracks > tracksMax { return nil }
+        if pluginsMin >= 0, s.plugins.count < pluginsMin { return nil }
+        if pluginsMax >= 0, s.plugins.count > pluginsMax { return nil }
+
+        var failed: Ignore = []
+        if !skip.contains(.versions), !versions.isEmpty, !versions.contains(version()) { failed.insert(.versions) }
 
         // Keys are compared by number, not by text: "C#" and "Db" are one note, and how it gets
         // written depends on the PreferFlatRootNote box in the set itself.
         if !skip.contains(.keyRoots), !keyRoots.isEmpty {
             let ok = keyRoots.contains(s.scaleRoot) || (s.scaleRoot >= 0 && keyRoots.contains(Self.anyKey))
-            if !ok { return false }
+            if !ok { failed.insert(.keyRoots) }
         }
-        if !skip.contains(.keyScales), !keyScales.isEmpty, !keyScales.contains(s.scaleIndex) { return false }
-
-        // Several tags mean "or", just like versions.
-        if !skip.contains(.tags), !tags.isEmpty {
-            let own = tagsOf(s.projectDir)
-            if !own.contains(where: { tags.contains($0) }) { return false }
-        }
-
-        if tracksMin >= 0, s.tracks < tracksMin { return false }
-        if tracksMax >= 0, s.tracks > tracksMax { return false }
-        if pluginsMin >= 0, s.plugins.count < pluginsMin { return false }
-        if pluginsMax >= 0, s.plugins.count > pluginsMax { return false }
+        if !skip.contains(.keyScales), !keyScales.isEmpty, !keyScales.contains(s.scaleIndex) { failed.insert(.keyScales) }
 
         if !skip.contains(.pluginsState) {
-            if pluginsMissingOnly, s.missingPlugins == 0 { return false }
-            if pluginsAllInstalled, s.missingPlugins > 0 { return false }
+            if pluginsMissingOnly, s.missingPlugins == 0 { failed.insert(.pluginsState) }
+            if pluginsAllInstalled, s.missingPlugins > 0 { failed.insert(.pluginsState) }
         }
 
         if !skip.contains(.fileState), filesComplete || filesMissing || filesUnreadable {
             let state = Self.fileState(of: s)
             let ok = (filesComplete && state == .complete) || (filesMissing && state == .missing)
                 || (filesUnreadable && state == .unreadable)
-            if !ok { return false }
+            if !ok { failed.insert(.fileState) }
         }
 
         if !skip.contains(.renders), previewHasRenders || previewNoRenders {
-            if !((previewHasRenders && s.hasRenders) || (previewNoRenders && !s.hasRenders)) { return false }
+            if !((previewHasRenders && s.hasRenders) || (previewNoRenders && !s.hasRenders)) { failed.insert(.renders) }
         }
 
-        if !skip.contains(.readiness), needsStatus {
-            let status = statusOf(s)
-            if !readiness.isEmpty, !readiness.contains(status.readiness) { return false }
-            if staleRenderOnly, !status.renderIsStale { return false }
+        // After one failure only its own facet can still qualify. Avoid looking up tags
+        // on a row that cannot contribute anything.
+        if failed.rawValue.nonzeroBitCount > (forFacets ? 1 : 0) { return nil }
+        if !skip.contains(.tags), !tags.isEmpty, !ownTags().contains(where: { tags.contains($0) }) {
+            return failed.isEmpty ? .tags : nil
         }
-        return true
+        return failed
     }
 
     public enum FileState: Sendable { case complete, missing, unreadable }
@@ -272,47 +281,53 @@ public struct SetFilterFacets: Equatable, Sendable {
         var r = SetFilterFacets()
         var versions = Set<String>(), roots = Set<Int>(), scales = Set<Int>(), tags = Set<String>()
         var noKey = false
-        for s in sets {
-            if !s.shortVersion.isEmpty { versions.insert(s.shortVersion) }
-            if s.scaleRoot < 0 { noKey = true } else if s.scaleRoot < 12 { roots.insert(s.scaleRoot) }
-            if s.scaleIndex >= 0, s.scaleIndex < Scales.scaleCount { scales.insert(s.scaleIndex) }
-            tags.formUnion(tagsOf(s.projectDir))
-        }
-        r.versions = versions.sorted { SetFilter.compareVersion($0, $1) == .orderedDescending }
-        r.roots = (roots.isEmpty ? [] : [SetFilter.anyKey]) + (noKey ? [SetFilter.noKey] : []) + roots.sorted()
-        r.scales = scales.sorted()
-        r.tags = tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-
-        // Facets: what is still possible with every OTHER group applied.
         var okVersions = Set<String>(), okRoots = Set<Int>(), okScales = Set<Int>(), okTags = Set<String>()
         for s in sets {
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .versions), !s.shortVersion.isEmpty { okVersions.insert(s.shortVersion) }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .keyRoots) {
+            let version = s.shortVersion
+            let ownTags = tagsOf(s.projectDir)
+            if !version.isEmpty { versions.insert(version) }
+            if s.scaleRoot < 0 { noKey = true } else if s.scaleRoot < 12 { roots.insert(s.scaleRoot) }
+            if s.scaleIndex >= 0, s.scaleIndex < Scales.scaleCount { scales.insert(s.scaleIndex) }
+            tags.formUnion(ownTags)
+
+            // A row passing every group contributes to all facets. A single failure can
+            // only contribute to the group it failed, since each facet ignores itself.
+            guard let failed = f.mismatches(s, version: version, ownTags: ownTags, forFacets: true) else { continue }
+            if failed.isEmpty {
+                let status = statusOf(s)
+                r.availableReadiness.insert(status.readiness)
+                if status.renderIsStale { r.canPickStale = true }
+                guard f.matchesStatus(status) else { continue }
+                r.matches += 1
+            } else if f.needsStatus, !f.matchesStatus(statusOf(s)) {
+                continue
+            }
+
+            if failed.isEmpty || failed == .versions { okVersions.insert(version) }
+            if failed.isEmpty || failed == .keyRoots {
                 okRoots.insert(s.scaleRoot)
                 if s.scaleRoot >= 0 { okRoots.insert(SetFilter.anyKey) }
             }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .keyScales), s.scaleIndex >= 0 { okScales.insert(s.scaleIndex) }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .tags) { okTags.formUnion(tagsOf(s.projectDir)) }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .pluginsState) {
+            if failed.isEmpty || failed == .keyScales { okScales.insert(s.scaleIndex) }
+            if failed.isEmpty || failed == .tags { okTags.formUnion(ownTags) }
+            if failed.isEmpty || failed == .pluginsState {
                 if s.missingPlugins > 0 { r.canPickMissingPlugins = true } else { r.canPickAllInstalled = true }
             }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .fileState) {
+            if failed.isEmpty || failed == .fileState {
                 switch SetFilter.fileState(of: s) {
                 case .complete: r.canPickComplete = true
                 case .missing: r.canPickMissingFiles = true
                 case .unreadable: r.canPickUnreadable = true
                 }
             }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .renders) {
+            if failed.isEmpty || failed == .renders {
                 if s.hasRenders { r.canPickHasRenders = true } else { r.canPickNoRenders = true }
             }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf, ignoring: .readiness) {
-                let status = statusOf(s)
-                r.availableReadiness.insert(status.readiness)
-                if status.renderIsStale { r.canPickStale = true }
-            }
-            if f.matches(s, tagsOf: tagsOf, statusOf: statusOf) { r.matches += 1 }
         }
+        r.versions = versions.sorted { SetFilter.compareVersion($0, $1) == .orderedDescending }
+        r.roots = (roots.isEmpty ? [] : [SetFilter.anyKey]) + (noKey ? [SetFilter.noKey] : []) + roots.sorted()
+        r.scales = scales.sorted()
+        r.tags = tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         r.disabledVersions = Set(r.versions).subtracting(okVersions)
         r.disabledRoots = Set(r.roots).subtracting(okRoots)
         r.disabledScales = Set(r.scales).subtracting(okScales)

@@ -128,6 +128,27 @@ final class AppHomeDiagTests: XCTestCase {
         XCTAssertFalse(AppHome.path.isEmpty)
     }
 
+    func testLogNeverTruncatesLinkedFilesOrReopensAReplacedPath() throws {
+        let t = makeTemp("log-links")
+        let fm = FileManager.default
+        let file = t.write("notes", "keep")
+        let log = Diag.defaultLogPath(dir: t.path)
+        defer { Diag.stop() }
+        try fm.createSymbolicLink(atPath: log, withDestinationPath: file)
+        Diag.start(dir: t.path)
+        XCTAssertNil(Diag.currentLogPath)
+        try fm.removeItem(atPath: log)
+        try fm.linkItem(atPath: file, toPath: log)
+        Diag.start(dir: t.path)
+        XCTAssertNil(Diag.currentLogPath)
+        try fm.removeItem(atPath: log)
+        Diag.start(dir: t.path)
+        try fm.removeItem(atPath: log)
+        try fm.createSymbolicLink(atPath: log, withDestinationPath: file)
+        Diag.info("one more message")
+        XCTAssertEqual(try String(contentsOfFile: file), "keep")
+    }
+
     func testDiagWritesAndTruncates() throws {
         let t = makeTemp()
         Diag.start(dir: t.path)

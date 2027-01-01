@@ -77,13 +77,14 @@ final class WaveformCache: @unchecked Sendable {
 
 enum WaveformReader {
     static let minBuckets = 16
+    static let maxBuckets = 16_384
     /// Frames decoded per read: the whole file never sits in memory.
     static let chunkFrames: AVAudioFrameCount = 65_536
 
     /// Envelope of the file in `buckets` columns. Blocking (reads the whole file): call it from
     /// a background task. `isCancelled` is polled between chunks.
     static func read(path: String, buckets requested: Int, isCancelled: () -> Bool = { false }) -> Waveform {
-        let buckets = Swift.max(minBuckets, requested)
+        let buckets = Swift.min(maxBuckets, Swift.max(minBuckets, requested))
         let cacheKey = WaveformCache.key(path: path, buckets: buckets)
         if let cacheKey, let hit = WaveformCache.shared.get(cacheKey) { return hit }
         let wave = decode(path: path, buckets: buckets, isCancelled: isCancelled)
@@ -100,27 +101,30 @@ enum WaveformReader {
             Diag.warn("wave: \(path): \(error.localizedDescription)")
             return .failed
         }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunkFrames) else {
-            Diag.warn("wave: \(path): no buffer for \(file.processingFormat)")
-            return .failed
-        }
-
         let total = file.length
         let rate = file.processingFormat.sampleRate
-        guard total > 0, rate > 0 else {
+        // Bound the frame × bucket arithmetic before allocating the decode buffer.
+        guard total > 0, total <= Int64.max / Int64(buckets), rate.isFinite, rate > 0 else {
             Diag.warn("wave: \(path): \(total) frames at \(rate) Hz")
             return .failed
         }
 
+        // Keep the decoded block within 16 MiB, even for multichannel recordings.
+        let channels = Int(file.processingFormat.channelCount)
+        guard channels > 0 else { return .failed }
+        let frames = AVAudioFrameCount(min(Int(chunkFrames), (16 << 20) / MemoryLayout<Float>.stride / channels))
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames) else {
+            Diag.warn("wave: \(path): no buffer for \(file.processingFormat)")
+            return .failed
+        }
         var lo = [Float](repeating: 0, count: buckets)
         var hi = [Float](repeating: 0, count: buckets)
         var seen = [Bool](repeating: false, count: buckets)
         var frame: AVAudioFramePosition = 0
-        let channels = Int(file.processingFormat.channelCount)
 
         while frame < total {
             if isCancelled() { return .failed }
-            do { try file.read(into: buffer, frameCount: chunkFrames) } catch {
+            do { try file.read(into: buffer, frameCount: frames) } catch {
                 Diag.warn("wave: \(path): stopped at frame \(frame) of \(total): \(error.localizedDescription)")
                 break
             }

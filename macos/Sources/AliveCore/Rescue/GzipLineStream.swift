@@ -17,12 +17,15 @@ final class GzipLineReader {
     private var pos = 0
     private var scan = 0
     private let chunk = 256 * 1024
+    private var input = Data()
+    private var inputOffset = 0
+    private lazy var output = [UInt8](repeating: 0, count: chunk)
     private let maxLine: Int
     private let maxTotal: Int
     private var total = 0
 
-    /// `maxLine` bounds a line without a newline (a file that is not a text set would otherwise
-    /// grow `pending` without limit); `maxTotal` bounds the inflated bytes (a bomb).
+    /// `maxLine` bounds one returned line, including its ending if present.
+    /// `maxTotal` bounds the inflated bytes, including those read ahead.
     /// Both throw `GzipError.tooLarge`.
     init(path: String, maxLine: Int = 512 * 1024 * 1024, maxTotal: Int = Gzip.maxInflatedBytes) throws {
         self.maxLine = maxLine
@@ -50,11 +53,13 @@ final class GzipLineReader {
     func next() throws -> [UInt8]? {
         while true {
             if let nl = newline(from: scan) {
+                guard nl + 1 - pos <= maxLine else { throw GzipError.tooLarge }
                 let line = Array(pending[pos...nl])
                 pos = nl + 1
                 scan = pos
                 return line
             }
+            guard pending.count - pos <= maxLine else { throw GzipError.tooLarge }
             scan = pending.count
             if finished {
                 guard pos < pending.count else { return nil }
@@ -70,7 +75,6 @@ final class GzipLineReader {
                 pos = 0
             }
             try fill()
-            if pending.count - pos > maxLine || total > maxTotal { throw GzipError.tooLarge }
         }
     }
 
@@ -82,44 +86,43 @@ final class GzipLineReader {
         }
     }
 
-    /// Reads and (if needed) inflates one more chunk into `pending`.
+    /// Limit each refill by *output*: a single compressed block may hold many MB of short
+    /// lines. Keep the unread input between calls, but never the borrowed zlib pointers.
     private func fill() throws {
-        guard let data = try handle.read(upToCount: chunk), !data.isEmpty else {
-            if inflating, !finished { throw GzipError.corrupt(code: Z_BUF_ERROR) }   // truncated
-            finished = true
+        if raw {
+            guard let data = try handle.read(upToCount: chunk), !data.isEmpty else {
+                finished = true
+                return
+            }
+            total += data.count
+            guard total <= maxTotal else { throw GzipError.tooLarge }
+            pending.append(contentsOf: data)
             return
         }
-        if raw { pending.append(contentsOf: data); total += data.count; return }
-
-        var input = [UInt8](data)
-        var out = [UInt8](repeating: 0, count: chunk)
-        var streamEnded = false
-        let before = pending.count
-        try input.withUnsafeMutableBufferPointer { inBuf in
-            stream.next_in = inBuf.baseAddress
-            stream.avail_in = uInt(inBuf.count)
-            // Keep going while input is left OR the last call filled the output buffer
-            // completely: zlib may still hold pending output with all input consumed.
-            var again = true
-            while again {
-                let status = out.withUnsafeMutableBufferPointer { o -> Int32 in
-                    stream.next_out = o.baseAddress
-                    stream.avail_out = uInt(o.count)
-                    return inflate(&stream, Z_NO_FLUSH)
-                }
-                // No progress possible without more input (the buffer was filled exactly).
-                if status == Z_BUF_ERROR && stream.avail_in == 0 { break }
-                guard status == Z_OK || status == Z_STREAM_END else { throw GzipError.corrupt(code: status) }
-                let produced = out.count - Int(stream.avail_out)
-                pending.append(contentsOf: out[0..<produced])
-                if status == Z_STREAM_END { streamEnded = true }
-                // A bomb is stopped as it grows, not after the chunk is fully inflated.
-                if pending.count - pos > maxLine || total + pending.count - before > maxTotal { throw GzipError.tooLarge }
-                again = !streamEnded && (stream.avail_in > 0 || stream.avail_out == 0)
+        if inputOffset == input.count {
+            // Even at EOF, let zlib drain an exactly full output buffer. Without a complete
+            // trailer it will eventually make no progress (Z_BUF_ERROR), a truncated file.
+            input = try handle.read(upToCount: chunk) ?? Data()
+            inputOffset = 0
+        }
+        let status = input.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            output.withUnsafeMutableBufferPointer { dst -> Int32 in
+                let start = src.bindMemory(to: Bytef.self).baseAddress?.advanced(by: inputOffset)
+                stream.next_in = UnsafeMutablePointer(mutating: start)
+                stream.avail_in = uInt(src.count - inputOffset)
+                stream.next_out = dst.baseAddress
+                stream.avail_out = uInt(dst.count)
+                defer { stream.next_in = nil; stream.next_out = nil }
+                return inflate(&stream, Z_NO_FLUSH)
             }
         }
-        total += pending.count - before
-        if streamEnded { finished = true }
+        guard status == Z_OK || status == Z_STREAM_END else { throw GzipError.corrupt(code: status) }
+        inputOffset = input.count - Int(stream.avail_in)
+        let produced = output.count - Int(stream.avail_out)
+        total += produced
+        guard total <= maxTotal else { throw GzipError.tooLarge }
+        pending.append(contentsOf: output.prefix(produced))
+        finished = status == Z_STREAM_END
     }
 }
 

@@ -3,17 +3,25 @@ import Foundation
 
 /// How one sample of the library is used: by which sets, in how many projects, and when last.
 public struct SampleUse: Sendable {
-    public var sets: [SetEntry] = []
+    // The catalog is shared by all samples. Store one index per use, and only
+    // materialize the entries when the inspector actually asks for them.
+    private var catalog: [SetEntry]
+    private var indices: [Int] = []
+    public var sets: [SetEntry] { indices.map { catalog[$0] } }
+
+    fileprivate init(catalog: [SetEntry]) { self.catalog = catalog }
+
     public var projects = 0
     /// The newest `modified` of the sets that use it (`.distantPast` — never).
     public var lastUsed = Date.distantPast
 
     /// Notes one more set; false when it was already there. The caller does the duplicate check
     /// (`isNew`) in O(1) — a popular sample is used by thousands of sets.
-    mutating func add(_ s: SetEntry, isNew: Bool) -> Bool {
+    mutating func add(_ index: Int, isNew: Bool) -> Bool {
+        let s = catalog[index]
         if s.modified > lastUsed { lastUsed = s.modified }
         guard isNew else { return false }
-        sets.append(s)
+        indices.append(index)
         return true
     }
 }
@@ -70,13 +78,10 @@ public struct SampleUsage: Sendable {
             return p.hasSuffix("/") ? p : p + "/"
         }
 
-        // Sizes of audio files are nearly unique, so a list is made only where two files do
-        // share one — a list per file would cost a few hundred thousand objects.
+        // Direct references need no size index. Build it once, on the first possible
+        // copy, and keep candidates only for sizes recorded by this catalog.
         var bySize: [Int64: [Int]] = [:]
-        for (i, f) in index.files.enumerated() {
-            if i % 8192 == 0, isCancelled() { return u }
-            bySize[f.size, default: []].append(i)
-        }
+        var indexedCopies = false
 
         // A folder's names are indexed only once somebody lands in it.
         var names: [Int: [String: Int]] = [:]
@@ -89,7 +94,7 @@ public struct SampleUsage: Sendable {
         var recorded = Set<UsePair>()
         var pathIds: [String: Int] = [:]
 
-        for s in sets {
+        for (setIndex, s) in sets.enumerated() {
             if isCancelled() { return u }
             let pathId = pathIds[s.path] ?? { let n = pathIds.count; pathIds[s.path] = n; return n }()
             let project = s.projectDir.lowercased()
@@ -101,12 +106,19 @@ public struct SampleUsage: Sendable {
                 if rootPrefixes.contains(where: { p.hasPrefix($0) }) {
                     direct(p, index, folderByPath, &names, &hits)
                 } else {
-                    guard copies(p, i < s.sampleSizes.count ? s.sampleSizes[i] : 0, index, bySize,
-                                 &copyNames, &hits, isCancelled: isCancelled) else { return u }
+                    guard i < s.sampleSizes.count, s.sampleSizes[i] > 0 else { continue }
+                    if !indexedCopies {
+                        guard indexSizes(sets, index, &bySize, isCancelled: isCancelled) else { return u }
+                        indexedCopies = true
+                    }
+                    guard copies(p, s.sampleSizes[i], index, bySize, &copyNames, &hits,
+                                 isCancelled: isCancelled) else { return u }
                 }
                 for f in hits {
                     let isNew = recorded.insert(UsePair(file: f, set: pathId)).inserted
-                    if u.byFile[f, default: SampleUse()].add(s, isNew: isNew) { u.bySet[s.path, default: []].append(f) }
+                    if u.byFile[f, default: SampleUse(catalog: sets)].add(setIndex, isNew: isNew) {
+                        u.bySet[s.path, default: []].append(f)
+                    }
                     projects[f, default: []].insert(project)
                 }
             }
@@ -148,6 +160,22 @@ public struct SampleUsage: Sendable {
         if let hit = names[dir]?[String(p[p.index(after: slash)...])] { hits.append(hit) }
     }
 
+    private static func indexSizes(_ sets: [SetEntry], _ index: SampleIndex, _ bySize: inout [Int64: [Int]],
+                                   isCancelled: () -> Bool) -> Bool {
+        for (i, set) in sets.enumerated() {
+            if i % 256 == 0, isCancelled() { return false }
+            for (j, size) in set.sampleSizes.enumerated() {
+                if j > 0, j % 8192 == 0, isCancelled() { return false }
+                if size > 0 { bySize[size] = [] }
+            }
+        }
+        for (i, file) in index.files.enumerated() {
+            if i % 8192 == 0, isCancelled() { return false }
+            bySize[file.size]?.append(i)
+        }
+        return true
+    }
+
     private static func copies(_ p: String, _ size: Int64, _ index: SampleIndex, _ bySize: [Int64: [Int]],
                                _ names: inout [Int64: [String: [Int]]], _ hits: inout [Int],
                                isCancelled: () -> Bool) -> Bool {
@@ -174,7 +202,8 @@ public struct SampleUsage: Sendable {
         if pa != pb { return pa > pb }
         let la = ua?.lastUsed ?? .distantPast, lb = ub?.lastUsed ?? .distantPast
         if la != lb { return la > lb }
-        return index.files[a].name.localizedStandardCompare(index.files[b].name) == .orderedAscending
+        let order = index.files[a].name.localizedStandardCompare(index.files[b].name)
+        return order == .orderedSame ? a < b : order == .orderedAscending
     }
 
     /// The used samples of a folder's subtree, the most used first.

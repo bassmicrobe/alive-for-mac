@@ -84,6 +84,35 @@ final class SamplesSnapshotTests: XCTestCase {
         XCTAssertEqual(n.copiesForPanel.files.count, 2, "… and there once it is built")
     }
 
+    func testReturningToThePublishedLensCancelsAnUnneededBuild() async throws {
+        let app = try makeApp()
+        let m = await started(app)
+        let original = m.snapshot?.key
+        m.lens = .duplicates
+        _ = m.listing
+        let obsolete = try XCTUnwrap(m.snapshotTask)
+        m.lens = .all
+        _ = m.listing
+        XCTAssertTrue(obsolete.isCancelled)
+        await obsolete.value
+        XCTAssertNil(m.snapshotTask)
+        XCTAssertEqual(m.snapshot?.key, original)
+        XCTAssertNil(m.snapshot?.copies)
+    }
+
+    func testAChangedInputWhileBuildingDoesNotRequireAnotherGetter() async throws {
+        let app = try makeApp()
+        let m = await started(app)
+        m.lens = .duplicates
+        _ = m.listing
+        let first = try XCTUnwrap(m.snapshotTask)
+        m.lens = .mostUsed
+        await first.value
+        await m.snapshotTask?.value
+        XCTAssertEqual(m.snapshot?.key.lens, .mostUsed)
+        XCTAssertNil(m.snapshot?.copies)
+    }
+
     func testTheNewestRequestWinsAndAnOldBuildIsNotPublished() async throws {
         let app = try makeApp()
         let m = await started(app)

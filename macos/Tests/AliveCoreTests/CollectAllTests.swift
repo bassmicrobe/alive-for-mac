@@ -353,6 +353,76 @@ final class CollectRunTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: zip), "old zip")
     }
 
+    func testConcurrentExportNeverReplacesOrCleansUpTheOtherResult() throws {
+        for zip in [false, true] {
+            let lib = Library(t: makeTemp())
+            var options = CollectOptions()
+            options.toZip = zip
+            let plan = CollectAll.plan(set: lib.set, deps: lib.deps, options: options, targetDir: lib.t.sub("Out/Song"))
+            let fm = FileManager.default
+            var created = false
+            XCTAssertThrowsError(try CollectAll.run(plan: plan, set: lib.set, info: lib.info, progress: { event in
+                guard event.phase == .writingSet else { return }
+                XCTAssertFalse(fm.fileExists(atPath: plan.outputPath))
+                if zip {
+                    lib.t.write("Out/Song.zip", "other archive")
+                } else {
+                    lib.t.write("Out/Song/keep", "other folder")
+                }
+                created = true
+            })) {
+                XCTAssertEqual($0 as? CollectError, .destinationExists(plan.outputPath))
+            }
+            XCTAssertTrue(created)
+            let other = zip ? plan.zipPath : plan.targetDir + "/keep"
+            XCTAssertEqual(try String(contentsOfFile: other), zip ? "other archive" : "other folder")
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: lib.t.sub("Out")), [zip ? "Song.zip" : "Song"])
+        }
+    }
+
+    func testFallbackOnVolumesWithoutExclusiveRenamePreservesExistingResults() throws {
+        let t = makeTemp()
+        for zip in [false, true] {
+            let name = zip ? "Song.zip" : "Song"
+            let file = zip ? name : name + "/Song.als"
+            t.write("first/" + file, "first")
+            t.write("second/" + file, "second")
+            let target = t.sub(name)
+            try CollectAll.publishWithoutExclusiveRename(t.sub("first/" + name), to: target, zip: zip)
+            XCTAssertThrowsError(try CollectAll.publishWithoutExclusiveRename(t.sub("second/" + name), to: target, zip: zip)) {
+                XCTAssertEqual($0 as? CollectError, .destinationExists(target))
+            }
+            XCTAssertEqual(try String(contentsOfFile: t.sub(file)), "first")
+        }
+    }
+
+    func testDanglingDestinationIsAnExistingEntry() throws {
+        let lib = Library(t: makeTemp())
+        let fm = FileManager.default
+        let dest = lib.t.mkdir("Out") + "/Song"
+        try fm.createSymbolicLink(atPath: dest, withDestinationPath: "missing")
+        XCTAssertThrowsError(try run(lib, target: dest)) {
+            XCTAssertEqual($0 as? CollectError, .destinationExists(dest))
+        }
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dest), "missing")
+    }
+
+    func testNestedLinksDoNotTravelInTheExportOrLeaveHalfABundle() throws {
+        let lib = Library(t: makeTemp())
+        let fm = FileManager.default
+        let target = lib.t.write("private/file", "private")
+        for dir in ["Elsewhere/Thing.amxd/Sounds", "Proj Project/Ableton Project Info/Nested"] {
+            let path = lib.t.mkdir(dir) + "/link"
+            try fm.createSymbolicLink(atPath: path, withDestinationPath: target)
+        }
+        let (result, plan) = try run(lib)
+        XCTAssertEqual(Set(result.failed.map(\.name)), ["Thing.amxd", "Nested"])
+        XCTAssertFalse(fm.fileExists(atPath: plan.targetDir + "/Devices/Thing.amxd"))
+        XCTAssertFalse(fm.fileExists(atPath: plan.targetDir + "/Ableton Project Info/Nested"))
+        XCTAssertEqual(try String(contentsOfFile: plan.targetDir + "/Ableton Project Info/Project.cfg"), "cfg")
+        XCTAssertEqual(try String(contentsOfFile: target), "private")
+    }
+
     func testNotEnoughSpaceIsRefusedBeforeCopying() throws {
         let lib = Library(t: makeTemp())
         var plan = CollectAll.plan(set: lib.set, deps: lib.deps, options: CollectOptions(), targetDir: lib.t.sub("Out/X"))

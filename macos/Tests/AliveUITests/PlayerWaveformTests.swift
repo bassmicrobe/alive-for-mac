@@ -35,6 +35,13 @@ final class PlayerWaveformDecodingTests: XCTestCase {
         return path
     }
 
+    func testExcessiveColumnRequestsAreBounded() throws {
+        let path = try wav("short.wav", frames: 64)
+        let wave = WaveformReader.read(path: path, buckets: .max)
+        XCTAssertTrue(wave.ok)
+        XCTAssertEqual(wave.buckets, WaveformReader.maxBuckets)
+    }
+
     func testSegmentsMatchThePerFrameBucketFormula() {
         for (total, buckets) in [(1000, 16), (10, 16), (65_537, 300), (7, 3), (100_000, 640)] {
             var seen = [Int](repeating: -1, count: total)

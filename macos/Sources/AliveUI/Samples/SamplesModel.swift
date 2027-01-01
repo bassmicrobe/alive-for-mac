@@ -199,7 +199,17 @@ final class SamplesModel {
 
     private func scheduleSnapshot() {
         let key = snapshotKey
-        if snapshot?.key == key || building == key { return }
+        if building == key { return }
+        if snapshot?.key == key {
+            // Returning to the displayed view while another lens is still computing.
+            if building != nil {
+                snapshotTask?.cancel()
+                buildSerial += 1
+                building = nil
+                snapshotTask = nil
+            }
+            return
+        }
         snapshotTask?.cancel()
         buildSerial += 1
         let serial = buildSerial
@@ -220,8 +230,13 @@ final class SamplesModel {
         building = nil
         snapshotTask = nil
         guard let built else { return }
+        guard built.key == snapshotKey else {
+            // Inputs may have changed without another getter being evaluated yet.
+            scheduleSnapshot()
+            return
+        }
         snapshot = built
-        if let id = deferredScroll, built.key == snapshotKey {
+        if let id = deferredScroll {
             deferredScroll = nil
             publishScroll(to: id)
         }
@@ -232,8 +247,9 @@ final class SamplesModel {
     /// What the folder panel needs beyond the snapshot, or nil while it is being worked out.
     func folderSummary(_ folder: Int) -> SampleFolderSummary? {
         _ = summaryRevision
-        guard let usage = readSnapshot()?.usage, !usageUnknown else { return nil }
-        let stamp = "\(indexGeneration)|\(app.catalog.revision)"
+        guard let snapshot = readSnapshot(), !usageUnknown else { return nil }
+        let usage = snapshot.usage
+        let stamp = "\(snapshot.key.indexGeneration)|\(snapshot.key.catalogRevision)"
         if stamp != summaryStamp {
             summaryStamp = stamp
             summaryTasks.values.forEach { $0.cancel() }

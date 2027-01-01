@@ -69,6 +69,16 @@ final class PluginTableTests: XCTestCase {
         XCTAssertNil(table.row(named: "zzz"))
     }
 
+    func testPluginSetsWithTiedDatesKeepCatalogOrderAndFoldRepeatedNames() {
+        let sets = [
+            Self.set("old", plugins: [("Bass", "")], modified: 1),
+            Self.set("z", plugins: [("bass", ""), ("BASS", "")], modified: 2),
+            Self.set("a", plugins: [("Bass", "")], modified: 2),
+        ]
+        let table = PluginTable(usage: [], sets: sets)
+        XCTAssertEqual(table.sets(using: "bass").map(\.name), ["z", "a", "old"])
+    }
+
     func testTheSameSetIsNotCountedTwiceForOnePlugin() {
         let e = Self.set("twice", plugins: [("Serum", "vst3:s"), ("Serum", "vst3:s")], modified: 1)
         let table = PluginTable(usage: [], sets: [e])

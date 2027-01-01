@@ -89,6 +89,27 @@ final class SampleListingTests: XCTestCase {
         XCTAssertEqual(list(idx, usage: u, lens: .mostUsed, query: "KIC").rows.count, 1)
     }
 
+    func testRankedViewsChooseTheTopRowsBeforeApplyingTheCap() {
+        let (t, root, idx) = build()
+        let all = idx.files.indices.map { i -> SetEntry in
+            var set = SetEntry()
+            set.path = t.sub("Music/Project \(i)/song.als")
+            set.modified = Date(timeIntervalSince1970: Double(i * 5 % idx.files.count))
+            set.samples = [idx.path(of: i)]
+            return set
+        }
+        let used = SampleUsage.compute(index: idx, sets: all)
+        let unused = usage(t, root, idx, ["Drums/kick.wav"])
+        for (lens, stats) in [(SampleLens.mostUsed, used), (.neverUsed, unused)] {
+            let full = list(idx, usage: stats, lens: lens)
+            for cap in 0...full.matches {
+                let cut = list(idx, usage: stats, lens: lens, cap: cap)
+                XCTAssertEqual(cut.rows, Array(full.rows.prefix(cap)))
+                XCTAssertEqual(cut.matches, full.matches)
+            }
+        }
+    }
+
     func testDuplicatesLensKeepsTheCopiesOrder() {
         let (_, _, idx) = build()
         let copies = SampleCopies.find(in: idx)

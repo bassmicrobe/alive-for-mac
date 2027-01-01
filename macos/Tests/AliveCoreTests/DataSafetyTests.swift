@@ -52,6 +52,61 @@ final class GzipSafetyTests: XCTestCase {
         XCTAssertThrowsError(try total.next()) { XCTAssertEqual($0 as? GzipError, .tooLarge) }
     }
 
+    func testLineLimitAppliesToEachLineAcrossChunks() throws {
+        let t = makeTemp()
+        let line = String(repeating: "a", count: 125) + "\r\n"
+        let tail = String(repeating: "b", count: 127)
+        let data = Data((String(repeating: line, count: 5_000) + tail).utf8)
+        // Compressed output crosses several refills; level 0 also splits the input.
+        for bytes in [data, try Gzip.compress(data), try Gzip.compress(data, level: 0)] {
+            let path = t.sub("short.als")
+            try bytes.write(to: URL(fileURLWithPath: path))
+            let reader = try GzipLineReader(path: path, maxLine: 127, maxTotal: data.count)
+            let expected = Array(line.utf8)
+            for _ in 0..<5_000 { XCTAssertEqual(try reader.next(), expected) }
+            XCTAssertEqual(try reader.next(), Array(tail.utf8))
+            XCTAssertNil(try reader.next())
+        }
+    }
+
+    func testLineLimitRejectsOversizedLinesWithOrWithoutNewline() throws {
+        let t = makeTemp()
+        for ending in ["", "\n"] {
+            let data = Data(("ok\n12345" + ending).utf8)
+            for bytes in [data, try Gzip.compress(data)] {
+                let path = t.sub("long.als")
+                try bytes.write(to: URL(fileURLWithPath: path))
+                let reader = try GzipLineReader(path: path, maxLine: 4)
+                XCTAssertEqual(try reader.next(), Array("ok\n".utf8))
+                XCTAssertThrowsError(try reader.next()) { XCTAssertEqual($0 as? GzipError, .tooLarge) }
+            }
+        }
+    }
+
+    func testLineReaderLimitsReadAheadAndStillChecksTotal() throws {
+        let t = makeTemp()
+        let chunk = 256 * 1024
+        let data = Data(("ok\n" + String(repeating: "x", count: chunk)).utf8)
+        for bytes in [data, try Gzip.compress(data)] {
+            let path = t.sub("read-ahead.als")
+            try bytes.write(to: URL(fileURLWithPath: path))
+            let reader = try GzipLineReader(path: path, maxTotal: chunk)
+            XCTAssertEqual(try reader.next(), Array("ok\n".utf8))
+            XCTAssertThrowsError(try reader.next()) { XCTAssertEqual($0 as? GzipError, .tooLarge) }
+        }
+    }
+
+    func testLineReaderRejectsTruncatedTrailerAfterFullChunk() throws {
+        let t = makeTemp()
+        let path = t.sub("truncated.als")
+        let compressed = try Gzip.compress(Data(repeating: 0x61, count: 256 * 1024))
+        try compressed.dropLast().write(to: URL(fileURLWithPath: path))
+        let reader = try GzipLineReader(path: path)
+        XCTAssertThrowsError(try reader.next()) { error in
+            guard let e = error as? GzipError, case .corrupt = e else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     func testWriterNeverTouchesAnExistingFile() throws {
         let t = makeTemp()
         let mine = t.write("Song.alive-probe.als", "somebody's own file")

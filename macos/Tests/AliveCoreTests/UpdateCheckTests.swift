@@ -101,6 +101,16 @@ final class UpdateCheckTests: XCTestCase {
         }
     }
 
+    func testReleaseLinksStayWithinTheMacRepository() {
+        let base = UpdateCheck.pageURL + "/tag/"
+        XCTAssertEqual(UpdateCheck.safePage(base + "v1.2.3-mac1"), base + "v1.2.3-mac1")
+        for link in ["https://github.com/other/project/releases/tag/v1",
+                     "https://example.github.com/anything", base + "../other", base + "..",
+                     base + "v1?next=other", base + "%2e%2e", base] {
+            XCTAssertNil(UpdateCheck.safePage(link), link)
+        }
+    }
+
     func testMissingLinkFallsBack() {
         let json = Data("{\"tag_name\":\"v9.0.0\"}".utf8)
         guard case .newer(let r, _) = UpdateCheck.outcome(status: 200, body: json, current: "0.1.0") else {
