@@ -76,24 +76,31 @@ public struct PluginRow: Identifiable, Sendable {
 /// The plugins of a catalog with what the table and the inspector need, built once per snapshot.
 public struct PluginTable: Sendable {
     public let rows: [PluginRow]
-    private let setsByName: [String: [SetEntry]]
+    private let catalog: [SetEntry]
+    private let setsByName: [String: [Int]]
 
     public init(usage: [PluginStat], sets: [SetEntry]) {
-        var by: [String: [SetEntry]] = [:]
-        for s in sets {
+        // Keep one catalog and a small index per use. All plugin lists share the same
+        // newest-first order, including the catalog order for sets with the same date.
+        catalog = sets
+        var by: [String: [Int]] = [:]
+        for i in sets.indices.sorted(by: { sets[$0].modified > sets[$1].modified }) {
             var seen = Set<String>()
-            for n in s.plugins where seen.insert(n.lowercased()).inserted { by[n.lowercased(), default: []].append(s) }
+            for name in sets[i].plugins {
+                let key = name.lowercased()
+                if seen.insert(key).inserted { by[key, default: []].append(i) }
+            }
         }
         setsByName = by
         rows = usage.map { st in
-            PluginRow(stat: st, lastUsed: by[st.name.lowercased()]?.map(\.modified).max())
+            PluginRow(stat: st, lastUsed: by[st.name.lowercased()]?.first.map { sets[$0].modified })
         }
     }
 
     /// The sets a plugin is used in, newest first (upstream lists them in catalog order; newest
     /// first is what one wants to open).
     public func sets(using name: String) -> [SetEntry] {
-        (setsByName[name.lowercased()] ?? []).sorted { $0.modified > $1.modified }
+        (setsByName[name.lowercased()] ?? []).map { catalog[$0] }
     }
 
     /// The row a set's plugin list points at: the used one if there is one.

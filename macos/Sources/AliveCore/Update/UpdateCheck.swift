@@ -121,10 +121,13 @@ public enum UpdateCheck {
         return step == .none ? .upToDate(latest: release) : .newer(release, step: step)
     }
 
-    /// Only an https link to github.com is ever offered to be opened.
+    /// This app uses simple version tags. For any other link, offer the known releases page.
     static func safePage(_ url: String?) -> String? {
-        guard let url, let u = URL(string: url), u.scheme == "https",
-              let host = u.host?.lowercased(), host == "github.com" || host.hasSuffix(".github.com")
+        let prefix = pageURL + "/tag/"
+        guard let url, url.hasPrefix(prefix) else { return nil }
+        let tag = url.dropFirst(prefix.count)
+        guard !tag.isEmpty, tag != ".", tag != "..",
+              tag.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-+_".contains($0)) })
         else { return nil }
         return url
     }
@@ -155,20 +158,35 @@ public protocol UpdateFetching: Sendable {
 }
 
 public struct URLSessionFetcher: UpdateFetching {
+    /// The request is for one fixed API endpoint. A redirect is an unexpected reply.
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     public init() {}
 
     public func get(_ request: URLRequest) async throws -> (Data, Int) {
         // Ephemeral: no cookies, no credentials, no cache kept on disk.
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = UpdateCheck.timeout
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         // Read as a stream and stop past the cap: the body of a hostile or broken server is
         // not held in memory whole.
         let (bytes, response) = try await session.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { return (Data(), status) }
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
             if data.count > UpdateCheck.maxBodyBytes { break }
         }
-        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        return (data, status)
     }
 }

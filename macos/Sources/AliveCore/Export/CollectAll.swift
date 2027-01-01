@@ -187,27 +187,20 @@ public enum CollectAll {
         let fm = FileManager.default
         try validate(plan)
 
-        // Archive mode stages the folder in a hidden folder beside the archive (the same volume,
-        // so "twice the space" is literally what is needed) and removes it afterwards;
-        // `--keepParent` gives the archive the same top folder as the folder mode would create.
-        let stageParent = plan.zip
-            ? ((plan.targetDir as NSString).deletingLastPathComponent as NSString)
-                .appendingPathComponent(".alive-collect-" + UUID().uuidString) : nil
-        let root = stageParent.map { ($0 as NSString).appendingPathComponent((plan.targetDir as NSString).lastPathComponent) }
-            ?? plan.targetDir
-        var ok = false
-        defer {
-            if !ok {
-                // Only what this run created: `validate` proved the destination did not exist.
-                try? fm.removeItem(atPath: stageParent ?? plan.targetDir)
-                if plan.zip { try? fm.removeItem(atPath: plan.zipPath) }
-            } else if let stageParent {
-                try? fm.removeItem(atPath: stageParent)
-            }
-        }
-
+        // Both modes work in a private sibling directory. Never clean up a path
+        // just because it did not exist when the plan was validated.
+        let parent = (plan.targetDir as NSString).deletingLastPathComponent
+        let name = (plan.targetDir as NSString).lastPathComponent
+        guard plan.targetDir.hasPrefix("/"), !name.isEmpty, name != ".", name != "..",
+              name != "/", !plan.targetDir.utf8.contains(0), !set.name.contains("/"),
+              !set.name.utf8.contains(0) else { throw CollectError.io("invalid export path") }
+        let stage = (parent as NSString).appendingPathComponent(".alive-collect-" + UUID().uuidString)
+        let root = (stage as NSString).appendingPathComponent(name)
         do {
-            try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            guard mkdir(stage, 0o700) == 0 else { throw posixError() }
+            defer { try? fm.removeItem(atPath: stage) }
+            try fm.createDirectory(atPath: root, withIntermediateDirectories: false)
             var result = CollectResult(output: plan.outputPath)
             var rewrites = plan.rewrites
             result.failed += try putProjectInfo(set, root: root)
@@ -217,8 +210,12 @@ public enum CollectAll {
                 if isCancelled() { throw CollectError.cancelled }
                 guard let rel = plan.dest[d.id] else { continue }
                 do {
+                    guard !rel.isEmpty, !rel.utf8.contains(0),
+                          !rel.split(separator: "/", omittingEmptySubsequences: false)
+                            .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+                    else { throw CollectError.io("invalid relative export path") }
                     try recheck(d)
-                    try put(d.path, to: (root as NSString).appendingPathComponent(rel))
+                    try put(d.realPath, to: (root as NSString).appendingPathComponent(rel))
                     result.copiedFiles += 1
                     result.copiedBytes += d.size
                 } catch {
@@ -231,8 +228,6 @@ public enum CollectAll {
                                                         reason: error.localizedDescription))
                     Diag.warn("collect: cannot copy \(d.path): \(error.localizedDescription)")
                     for i in d.refIndexes { rewrites[i] = nil }
-                    // A half-copied bundle is worse than a missing one.
-                    try? fm.removeItem(atPath: (root as NSString).appendingPathComponent(rel))
                 }
                 done += 1
                 progress(CollectProgress(phase: .copying, done: done, total: plan.copy.count, current: d.name))
@@ -262,9 +257,18 @@ public enum CollectAll {
 
             if plan.zip {
                 progress(CollectProgress(phase: .packing, done: done, total: plan.copy.count, current: ""))
-                try pack(folder: root, into: plan.zipPath, isCancelled: isCancelled)
+                try pack(folder: root, into: root + ".zip", isCancelled: isCancelled)
             }
-            ok = true
+            if isCancelled() { throw CollectError.cancelled }
+            let completed = plan.zip ? root + ".zip" : root
+            if renamex_np(completed, plan.outputPath, UInt32(RENAME_EXCL)) != 0 {
+                let code = errno
+                if code == EEXIST { throw CollectError.destinationExists(plan.outputPath) }
+                guard code == ENOTSUP else { throw posixError(code) }
+                // A second copy of the archive fits once the staged source is gone.
+                if plan.zip { try fm.removeItem(atPath: root) }
+                try publishWithoutExclusiveRename(completed, to: plan.outputPath, zip: plan.zip)
+            }
             return result
         } catch let e as CollectError {
             throw e
@@ -275,9 +279,9 @@ public enum CollectAll {
 
     /// Nothing is ever merged into or overwritten: the destination must be new.
     static func validate(_ plan: CollectPlan) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: plan.targetDir) { throw CollectError.destinationExists(plan.targetDir) }
-        if plan.zip, fm.fileExists(atPath: plan.zipPath) { throw CollectError.destinationExists(plan.zipPath) }
+        var st = stat()
+        if lstat(plan.targetDir, &st) == 0 { throw CollectError.destinationExists(plan.targetDir) }
+        if plan.zip, lstat(plan.zipPath, &st) == 0 { throw CollectError.destinationExists(plan.zipPath) }
         if !plan.fits { throw CollectError.notEnoughSpace(needed: plan.zip ? plan.totalBytes * 2 : plan.totalBytes,
                                                           free: plan.freeBytes) }
     }
@@ -307,19 +311,22 @@ public enum CollectAll {
             return []
         }
         try fm.createDirectory(atPath: dst, withIntermediateDirectories: true)
-        do {
-            for n in names where !n.hasPrefix(".") {
-                // A link in a project's info folder is not followed either: it could point
-                // anywhere (a private key), and nothing there needs to be a link.
-                let child = (src as NSString).appendingPathComponent(n)
-                guard lstat(child, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else {
-                    Diag.warn("collect: project info: skipped a link (\(child))")
-                    continue
-                }
-                try put(child, to: (dst as NSString).appendingPathComponent(n), anyFolder: true)
+        var failed: [CollectFailure] = []
+        for n in names where !n.hasPrefix(".") {
+            let child = (src as NSString).appendingPathComponent(n)
+            // Top-level links in this optional metadata folder have always been skipped.
+            if lstat(child, &st) == 0, st.st_mode & S_IFMT == S_IFLNK {
+                Diag.warn("collect: project info: skipped a link (\(child))")
+                continue
             }
-        } catch { Diag.info("collect: project info: \(error.localizedDescription)") }
-        return []
+            do {
+                try put(child, to: (dst as NSString).appendingPathComponent(n), anyFolder: true)
+            } catch {
+                Diag.warn("collect: project info: \(error.localizedDescription)")
+                failed.append(CollectFailure(name: n, path: child, reason: error.localizedDescription))
+            }
+        }
+        return failed
     }
 
     /// The plan was made a moment ago; the file system may have moved since. What is copied
@@ -331,22 +338,66 @@ public enum CollectAll {
         }
     }
 
-    /// Copies a file or a bundle folder (.adg/.amxd) with everything inside. A symlink source is
-    /// followed: a link in the export would dangle — but only to a plain file or a known
-    /// bundle, never to a device node or a folder of something else. Never overwrites.
+    private static func posixError(_ code: Int32 = errno) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    /// Some volumes have no RENAME_EXCL. Reserve the name with an exclusive create
+    /// instead of a check followed by an overwriting rename.
+    static func publishWithoutExclusiveRename(_ source: String, to target: String, zip: Bool) throws {
+        if zip {
+            let flags = copyfile_flags_t(COPYFILE_DATA | COPYFILE_EXCL)
+            if copyfile(source, target, nil, flags) == 0 { return }
+        } else if mkdir(target, 0o700) == 0 {
+            // A directory rename can replace only an empty directory. If something
+            // appeared in our reservation, preserve it and report the conflict.
+            if rename(source, target) == 0 { return }
+            let code = errno
+            rmdir(target)
+            if code == ENOTEMPTY || code == EEXIST { throw CollectError.destinationExists(target) }
+            throw posixError(code)
+        }
+        let code = errno
+        if code == EEXIST { throw CollectError.destinationExists(target) }
+        throw posixError(code)
+    }
+
+    /// Copy the vetted path itself. Never introduce a symlink into the staging tree:
+    /// another dependency could subsequently write below it. A failed bundle is
+    /// removed only after we have created its top-level directory exclusively.
     static func put(_ src: String, to dst: String, anyFolder: Bool = false) throws {
         let fm = FileManager.default
-        let real = CollectSafety.realPath(src) ?? URL(fileURLWithPath: src).resolvingSymlinksInPath().path
         var st = stat()
-        guard stat(real, &st) == 0 else { throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: src]) }
-        let ext = (real as NSString).pathExtension.lowercased()
-        switch st.st_mode & S_IFMT {
-        case S_IFREG: break
-        case S_IFDIR where anyFolder || CollectSafety.bundleExtensions.contains(ext): break
-        default: throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSFilePathErrorKey: src])
-        }
+        guard lstat(src, &st) == 0 else { throw posixError() }
         try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try fm.copyItem(atPath: real, toPath: dst)
+        if st.st_mode & S_IFMT == S_IFREG {
+            try fm.copyItem(atPath: src, toPath: dst)
+            return
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR,
+              anyFolder || CollectSafety.bundleExtensions.contains((src as NSString).pathExtension.lowercased())
+        else { throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSFilePathErrorKey: src]) }
+        guard mkdir(dst, 0o755) == 0 else { throw posixError() }
+        do {
+            var pending = [(src, dst)]
+            while let (source, target) = pending.popLast() {
+                for name in try fm.contentsOfDirectory(atPath: source) where !name.hasPrefix(".") {
+                    let from = (source as NSString).appendingPathComponent(name)
+                    let to = (target as NSString).appendingPathComponent(name)
+                    guard lstat(from, &st) == 0 else { throw posixError() }
+                    switch st.st_mode & S_IFMT {
+                    case S_IFREG: try fm.copyItem(atPath: from, toPath: to)
+                    case S_IFDIR:
+                        guard mkdir(to, 0o755) == 0 else { throw posixError() }
+                        pending.append((from, to))
+                    default: throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSFilePathErrorKey: from])
+                    }
+                }
+            }
+        } catch {
+            try? fm.removeItem(atPath: dst)
+            throw error
+        }
     }
 
     /// `ditto -c -k --sequesterRsrc --keepParent <folder> <zip>` — Finder-compatible archive.

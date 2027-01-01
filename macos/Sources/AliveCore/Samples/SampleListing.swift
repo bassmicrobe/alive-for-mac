@@ -95,27 +95,62 @@ public enum SampleLister {
         if isCancelled() { return out }
 
         out.matches = folders.count + files.count
-        // The cut goes before the sort: ordering a hundred thousand names on every letter typed
-        // would be the slow part, and whoever sees "first 5000" types another letter.
-        if folders.count > cap { folders = Array(folders.prefix(cap)) }
-        if files.count > cap - folders.count { files = Array(files.prefix(max(0, cap - folders.count))) }
-
-        if isCancelled() { return out }
+        // Keep plain searches bounded before sorting. A ranked view, however, must
+        // choose its best matches from all candidates, not a dictionary's first keys.
+        let limit = max(0, cap)
         if sort.column == nil && lens == .neverUsed {
-            folders.sort { index.folders[$0].totalBytes > index.folders[$1].totalBytes }
+            folders = ranked(folders, limit: limit, isCancelled: isCancelled) {
+                let a = index.folders[$0].totalBytes, b = index.folders[$1].totalBytes
+                return a == b ? $0 < $1 : a > b
+            }
         } else {
+            if folders.count > limit { folders.removeSubrange(limit...) }
             folders = ctx.sortedFolders(folders, isRoot: false)
         }
         if isCancelled() { return out }
-        // Duplicates keep the copies' order: the most room wasted first, copies side by side.
+        let remaining = limit - folders.count
         if lens == .mostUsed && sort.column == nil {
-            files.sort { usage.compareUse($0, $1, in: index) }
-        } else if lens != .duplicates || sort.column != nil {
-            files = ctx.sortedFiles(files)
+            files = ranked(files, limit: remaining, isCancelled: isCancelled) {
+                usage.compareUse($0, $1, in: index)
+            }
+        } else {
+            if files.count > remaining { files.removeSubrange(remaining...) }
+            // Duplicates keep the copies' order: most room wasted first, copies side by side.
+            if lens != .duplicates || sort.column != nil { files = ctx.sortedFiles(files) }
         }
+        if isCancelled() { return out }
 
         out.rows = folders.map { ctx.folderRow($0, 0) } + files.map { ctx.fileRow($0, 0) }
         return out
+    }
+
+    /// Keep at most `limit` indices in a heap, with the weakest match at its root.
+    /// Only the final short list needs a full sort.
+    private static func ranked(_ candidates: [Int], limit: Int, isCancelled: () -> Bool,
+                               before: (Int, Int) -> Bool) -> [Int] {
+        guard limit > 0 else { return [] }
+        guard candidates.count > limit else { return candidates.sorted(by: before) }
+        var best = Array(candidates.prefix(limit))
+        func siftDown(_ start: Int) {
+            var i = start
+            while 2 * i + 1 < limit {
+                var child = 2 * i + 1
+                if child + 1 < limit, before(best[child], best[child + 1]) { child += 1 }
+                guard before(best[i], best[child]) else { break }
+                best.swapAt(i, child)
+                i = child
+            }
+        }
+        for i in (0..<(limit / 2)).reversed() { siftDown(i) }
+        for i in limit..<candidates.count {
+            if i % 512 == 0, isCancelled() { return [] }
+            if before(candidates[i], best[0]) {
+                best[0] = candidates[i]
+                siftDown(0)
+            }
+        }
+        best.sort(by: before)
+        return best
     }
 
     /// Lowercased paths of every folder from `folder` up to its root — what must be open for the

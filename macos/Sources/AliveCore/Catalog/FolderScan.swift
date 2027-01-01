@@ -22,6 +22,7 @@ public enum FolderScan {
         .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isHiddenKey,
         .fileSizeKey, .creationDateKey, .contentModificationDateKey,
     ]
+    private static let resourceKeySet = Set(resourceKeys)
 
     /// One entry of a folder.
     public struct Entry: Sendable {
@@ -44,7 +45,7 @@ public enum FolderScan {
         for item in items {
             let name = item.lastPathComponent
             if name.hasPrefix(".") { continue }                  // hidden: .DS_Store, ._AppleDouble…
-            guard let v = try? item.resourceValues(forKeys: Set(resourceKeys)) else { continue }
+            guard let v = try? item.resourceValues(forKeys: resourceKeySet) else { continue }
             if v.isSymbolicLink == true { continue }             // no loops, no double walks
             if v.isHidden == true { continue }
             out.append(Entry(name: name, isDirectory: v.isDirectory == true, isPackage: v.isPackage == true,

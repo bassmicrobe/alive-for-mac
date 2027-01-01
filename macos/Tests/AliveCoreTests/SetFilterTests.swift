@@ -241,6 +241,82 @@ final class SetFilterTests: XCTestCase {
         XCTAssertTrue(x.canPickNoRenders)
     }
 
+    func testFacetsLookUpTagsAndStatusOncePerSet() {
+        let sets = (0..<100).map { set("Song-\($0)") }
+        var filter = SetFilter()
+        filter.tags = ["mix"]
+        filter.readiness = [.ready]
+        var tags = 0, statuses = 0
+        let facets = SetFilterFacets.make(sets: sets, filter: filter, tagsOf: { _ in
+            tags += 1
+            return ["mix"]
+        }, statusOf: { _ in
+            statuses += 1
+            return SetStatus()
+        })
+        XCTAssertEqual(facets.matches, sets.count)
+        XCTAssertEqual(tags, sets.count)
+        XCTAssertEqual(statuses, sets.count)
+    }
+
+    func testFacetAvailabilityAgreesWithIgnoringEachGroup() {
+        let sets = [
+            set("base", root: 0, scale: 1, renders: true),
+            set("version", creator: "Live 11.0", root: 0, scale: 1, renders: true),
+            set("root", root: -1, scale: 1, renders: true),
+            set("scale", root: 0, scale: 2, renders: true),
+            set("tags", root: 0, scale: 1, renders: true, dir: "/p/B Project"),
+            set("plugins", missingPlugins: 1, root: 0, scale: 1, renders: true),
+            set("lost", missingFiles: 1, root: 0, scale: 1, renders: true),
+            set("bad", error: "error", root: 0, scale: 1, renders: true),
+            set("render", root: 0, scale: 1),
+            set("offline", root: 0, scale: 1, renders: true),
+            set("two", creator: "Live 10.0", root: 2, scale: 1, renders: true),
+            set("bounds", creator: "Live 9.0", tracks: 0, root: 0, scale: 1, renders: true),
+        ]
+        let tags: (String) -> [String] = { $0 == "/p/A Project" ? ["mix"] : ["other"] }
+        let status = statuses(["offline": SetStatus(offlineFiles: 1, renderIsStale: true)])
+        var active = SetFilter()
+        active.tracksMin = 1
+        active.versions = ["12.1"]
+        active.tags = ["mix"]
+        active.keyRoots = [0]
+        active.keyScales = [1]
+        active.pluginsAllInstalled = true
+        active.filesComplete = true
+        active.previewHasRenders = true
+        active.readiness = [.ready]
+        var stale = active
+        stale.staleRenderOnly = true
+
+        for filter in [SetFilter(), active, stale] {
+            func passing(_ skip: SetFilter.Ignore) -> [SetEntry] {
+                sets.filter { filter.matches($0, tagsOf: tags, statusOf: status, ignoring: skip) }
+            }
+            let facets = SetFilterFacets.make(sets: sets, filter: filter, tagsOf: tags, statusOf: status)
+            XCTAssertEqual(facets.matches, passing([]).count)
+            XCTAssertEqual(facets.disabledVersions, Set(facets.versions).subtracting(passing(.versions).map(\.shortVersion)))
+            var roots = Set(passing(.keyRoots).map(\.scaleRoot))
+            if roots.contains(where: { $0 >= 0 }) { roots.insert(SetFilter.anyKey) }
+            XCTAssertEqual(facets.disabledRoots, Set(facets.roots).subtracting(roots))
+            XCTAssertEqual(facets.disabledScales, Set(facets.scales).subtracting(passing(.keyScales).map(\.scaleIndex)))
+            XCTAssertEqual(facets.disabledTags, Set(facets.tags).subtracting(passing(.tags).flatMap { tags($0.projectDir) }))
+            let plugins = passing(.pluginsState)
+            XCTAssertEqual(facets.canPickMissingPlugins, plugins.contains { $0.missingPlugins > 0 })
+            XCTAssertEqual(facets.canPickAllInstalled, plugins.contains { $0.missingPlugins == 0 })
+            let states = passing(.fileState).map { SetFilter.fileState(of: $0) }
+            XCTAssertEqual(facets.canPickComplete, states.contains(.complete))
+            XCTAssertEqual(facets.canPickMissingFiles, states.contains(.missing))
+            XCTAssertEqual(facets.canPickUnreadable, states.contains(.unreadable))
+            let renders = passing(.renders)
+            XCTAssertEqual(facets.canPickHasRenders, renders.contains { $0.hasRenders })
+            XCTAssertEqual(facets.canPickNoRenders, renders.contains { !$0.hasRenders })
+            let available = passing(.readiness).map(status)
+            XCTAssertEqual(facets.availableReadiness, Set(available.map(\.readiness)))
+            XCTAssertEqual(facets.canPickStale, available.contains { $0.renderIsStale })
+        }
+    }
+
     func testFacetsForAnEmptyCatalog() {
         let x = SetFilterFacets.make(sets: [], filter: SetFilter(), tagsOf: noTags)
         XCTAssertTrue(x.versions.isEmpty)

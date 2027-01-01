@@ -79,9 +79,13 @@ struct Metrics {
         scale.isCategorical = true
         scale.color = .classes
 
-        var place = Metric(id: "place", title: .metricCollection,
-                           value: { $0.place.isEmpty ? nan : Double(places.index(of: $0.place)) },
-                           text: { $0.place.isEmpty ? "—" : $0.place })
+        var place = Metric(id: "place", title: .metricCollection, value: { set in
+            let shelf = set.place
+            return shelf.isEmpty ? nan : Double(places.index(of: shelf))
+        }, text: { set in
+            let shelf = set.place
+            return shelf.isEmpty ? "—" : shelf
+        })
         place.isCategorical = true
         place.color = .classes
 
@@ -224,27 +228,28 @@ struct ValueRange: Equatable {
 
     init() {}
 
-    init(sets: [SetEntry], metric m: Metric) {
+    /// Keep the source indices for the labels. Sorting by the raw value is stable for ties,
+    /// and the log transform preserves the order, so only the two endpoints need it here.
+    init(sets: [SetEntry], metric m: Metric, onEdges: (SetEntry, SetEntry) -> Void = { _, _ in }) {
         isLog = m.isLog
-        var v: [Double] = []
-        v.reserveCapacity(sets.count)
-        for s in sets {
-            let d = m.value(s)
-            if d.isNaN { continue }
-            v.append(m.isLog ? log10(1 + max(0, d)) : d)
+        var values: [(raw: Double, index: Int)] = []
+        values.reserveCapacity(sets.count)
+        for i in sets.indices {
+            let raw = m.value(sets[i])
+            if !raw.isNaN { values.append((raw, i)) }
         }
-        guard !v.isEmpty else { return }
-        v.sort()
+        guard !values.isEmpty else { return }
+        values.sort { $0.raw < $1.raw }
         isEmpty = false
         // Percentiles are of no use for categories: every class has to land on the scale,
         // including the single set in a rare mode.
-        if m.isCategorical || v.count < 20 {
-            lo = v[0]; hi = v[v.count - 1]
-        } else {
-            lo = v[Int(Double(v.count) * 0.02)]
-            hi = v[Int(Double(v.count) * 0.98)]
-        }
+        let full = m.isCategorical || values.count < 20
+        let low = values[full ? 0 : Int(Double(values.count) * 0.02)]
+        let high = values[full ? values.count - 1 : Int(Double(values.count) * 0.98)]
+        lo = isLog ? log10(1 + max(0, low.raw)) : low.raw
+        hi = isLog ? log10(1 + max(0, high.raw)) : high.raw
         if hi - lo < 1e-9 { lo -= 0.5; hi += 0.5 }
+        onEdges(sets[low.index], sets[high.index])
     }
 
     /// 0…1 with clamping at the edges. NaN in — NaN out.
@@ -276,16 +281,12 @@ struct Axis {
     /// Computes the scale and the labels of its two edges over `sets` (the same 2nd/98th
     /// percentile rule as the scale, so the label names a set that really sits at the edge).
     mutating func fit(_ sets: [SetEntry]) {
-        range = ValueRange(sets: sets, metric: metric)
         loText = ""; hiText = ""
         let m = metric
-        let ok = sets.filter { !m.value($0).isNaN }.sorted { m.value($0) < m.value($1) }
-        guard !ok.isEmpty else { return }
-        let edgeToEdge = m.isCategorical || ok.count < 20
-        let lo = edgeToEdge ? 0 : Int(Double(ok.count) * 0.02)
-        let hi = min(ok.count - 1, edgeToEdge ? ok.count - 1 : Int(Double(ok.count) * 0.98))
-        loText = m.text(ok[lo])
-        hiText = m.text(ok[hi])
+        range = ValueRange(sets: sets, metric: m) { low, high in
+            loText = m.text(low)
+            hiText = m.text(high)
+        }
     }
 
     /// The channel is off — the scale is not computed and the edge is not labelled.

@@ -200,6 +200,42 @@ final class ValueRangeTests: XCTestCase {
         axis.fit([])
         XCTAssertEqual(axis.hiText, "")
     }
+
+    func testAxisFitMeasuresOnceAndLabelsLogPercentilesAfterDroppingNaN() {
+        var calls = 0
+        var metric = Metric(id: "test", title: .metricTracks, value: { set in
+            calls += 1
+            return set.tracks == 0 ? .nan : Double(set.tracks)
+        }, text: { $0.name })
+        metric.isLog = true
+        var axis = Axis(metric: metric)
+        let input = (0...100).reversed().map { statSet("set \($0)", tracks: $0) }
+        axis.fit(input)
+        XCTAssertEqual(calls, input.count)
+        XCTAssertEqual(axis.loText, "set 3")
+        XCTAssertEqual(axis.hiText, "set 99")
+        XCTAssertEqual(axis.range.at(0), 3, accuracy: 1e-9)
+        XCTAssertEqual(axis.range.at(1), 99, accuracy: 1e-9)
+
+        axis.fit(sets([0]))
+        XCTAssertTrue(axis.range.isEmpty)
+        XCTAssertEqual(axis.loText, "")
+        XCTAssertEqual(axis.hiText, "")
+    }
+
+    func testCategoricalAxisKeepsRareClassesAndStableLabelsForTies() {
+        var axis = Axis(metric: metrics.byId("key"))
+        let first = statSet("first", key: (0, 0, "C Major"))
+        let last = statSet("last", key: (0, 1, "C Minor"))
+        let rare = statSet("rare", key: (11, 0, "B Major"))
+        axis.fit([first, rare] + Array(repeating: last, count: 98))
+        XCTAssertEqual(axis.loText, "C Major")
+        XCTAssertEqual(axis.hiText, "B Major")
+        axis.fit([first, last])
+        XCTAssertEqual(axis.loText, "C Major")
+        XCTAssertEqual(axis.hiText, "C Minor")
+        XCTAssertEqual(axis.range.norm(0), 0.5)
+    }
 }
 
 final class StatPaletteTests: XCTestCase {

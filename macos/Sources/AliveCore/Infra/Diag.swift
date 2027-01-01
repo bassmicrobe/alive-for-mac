@@ -7,6 +7,7 @@ import Foundation
 public enum Diag {
     private static let gate = NSLock()
     private static var logPath: String?
+    private static var log: FileHandle?
 
     public static var currentLogPath: String? { gate.lock(); defer { gate.unlock() }; return logPath }
     public static func defaultLogPath(dir: String = AppHome.path) -> String { AppHome.file("alive.log", in: dir) }
@@ -14,19 +15,38 @@ public enum Diag {
     /// Truncates the log and writes the environment snapshot.
     public static func start(dir: String = AppHome.path) {
         gate.lock()
-        do {
-            try AppHome.ensure(dir)
-            let path = defaultLogPath(dir: dir)
-            try Data().write(to: URL(fileURLWithPath: path))
+        try? log?.close()
+        log = nil
+        logPath = nil
+        let path = defaultLogPath(dir: dir)
+        if (try? AppHome.ensure(dir)) != nil, let handle = openLog(path) {
+            log = handle
             logPath = path
-        } catch {
-            logPath = nil
         }
         gate.unlock()
         append(snapshot())
     }
 
-    public static func stop() { gate.lock(); logPath = nil; gate.unlock() }
+    // Inspect the opened descriptor before truncating it. Keep it for this run, so
+    // later writes cannot be redirected by swapping the directory entry.
+    private static func openLog(_ path: String) -> FileHandle? {
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
+              ftruncate(fd, 0) == 0 else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    public static func stop() {
+        gate.lock(); defer { gate.unlock() }
+        try? log?.close()
+        log = nil
+        logPath = nil
+    }
 
     public static func info(_ text: String) { append(stamp() + "  " + text) }
     public static func warn(_ text: String) { append(stamp() + "  WARN " + text) }
@@ -37,34 +57,39 @@ public enum Diag {
         append(stamp() + "  " + context + " FAILED: " + detail)
     }
 
-    private static func stamp() -> String { format("HH:mm:ss") }
+    private static let clockFormatter = formatter("HH:mm:ss")
+    private static func stamp() -> String { clockFormatter.string(from: Date()) }
 
-    private static func format(_ pattern: String) -> String {
+    private static func formatter(_ pattern: String) -> DateFormatter {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = pattern
-        return f.string(from: Date())
+        return f
     }
 
     /// The home folder is written as `~`: a log gets attached to bug reports, and the user name
     /// inside every path is nobody's business but the owner's.
-    static func redacted(_ text: String, home: String = NSHomeDirectory()) -> String {
-        guard home.count > 1 else { return text }
+    private static let homePattern = pathPattern(NSHomeDirectory())
+
+    private static func pathPattern(_ home: String) -> NSRegularExpression? {
+        guard home.count > 1 else { return nil }
         let base = home.hasSuffix("/") ? String(home.dropLast()) : home
         // Whole path components only: "/Users/jane" must not eat into "/Users/janedoe".
         let pattern = NSRegularExpression.escapedPattern(for: base) + "(?![^/\\s\"'),:;\\]])"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
+        return try? NSRegularExpression(pattern: pattern)
+    }
+
+    static func redacted(_ text: String, home: String? = nil) -> String {
+        let pattern = home.map(pathPattern) ?? homePattern
+        guard let re = pattern else { return text }
         return re.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                            withTemplate: "~")
     }
 
     private static func append(_ text: String) {
         gate.lock(); defer { gate.unlock() }
-        guard let path = logPath, let data = (redacted(text) + "\n").data(using: .utf8),
-              let h = FileHandle(forWritingAtPath: path) else { return }
-        defer { try? h.close() }
-        _ = try? h.seekToEnd()
-        try? h.write(contentsOf: data)
+        guard let log else { return }
+        try? log.write(contentsOf: Data((redacted(text) + "\n").utf8))
     }
 
     /// Everything worth knowing about someone else's machine, in one piece.
@@ -72,7 +97,7 @@ public enum Diag {
         let pi = ProcessInfo.processInfo
         let e = env ?? LiveEnvironment.detect()
         let lines = [
-            "Alive for Mac   " + format("yyyy-MM-dd HH:mm:ss"),
+            "Alive for Mac   " + formatter("yyyy-MM-dd HH:mm:ss").string(from: Date()),
             "macOS      " + pi.operatingSystemVersionString,
             "cpus       \(pi.activeProcessorCount)",
             "Live       " + (e.installDir.isEmpty ? "not found" : e.installDir),

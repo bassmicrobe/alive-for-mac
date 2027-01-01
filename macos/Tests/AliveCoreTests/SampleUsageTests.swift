@@ -68,6 +68,19 @@ final class SampleUsageTests: XCTestCase {
         _ = root
     }
 
+    func testDirectAndCopiedUsesPreserveCatalogOrderAndIndependentSizes() {
+        let (t, root, idx) = library()
+        let kick = fileIndex(idx, "kick.wav"), snare = fileIndex(idx, "snare.wav")
+        let a = set(t, "A Project/a.als", samples: [(root + "/Drums/kick.wav", 0)], modified: 10)
+        let b = set(t, "B Project/b.als", samples: [("/other/Kick.wav", idx.files[kick].size)], modified: 20)
+        let c = set(t, "C Project/c.als", samples: [("/other/snare.wav", idx.files[snare].size)], modified: 30)
+        let u = SampleUsage.compute(index: idx, sets: [a, b, c], offlineReferences: [c.path: [a.samples[0]]])
+        XCTAssertEqual(u.of(file: kick)?.sets, [a, b, c])
+        XCTAssertEqual(u.of(file: snare)?.sets, [c])
+        XCTAssertEqual(u.files(ofSet: c.path), [snare, kick])
+        XCTAssertEqual(u.of(file: kick)?.lastUsed, c.modified)
+    }
+
     func testPathsAreMatchedRegardlessOfCase() {
         let (t, root, idx) = library()
         let sets = [set(t, "S Project/s.als", samples: [(root.uppercased() + "/DRUMS/KICK.WAV", 0)], modified: 1)]
